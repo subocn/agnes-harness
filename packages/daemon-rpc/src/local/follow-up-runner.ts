@@ -112,7 +112,11 @@ export function createFollowUpRunner(
           try {
             const invocation = await queued.start()
             running = invocation.run(() =>
-              entry.session.run({ until: 'turn-end', signal: flight.abort.signal }),
+              entry.session.run({
+                until: 'turn-end',
+                signal: flight.abort.signal,
+                continueRetryable: true,
+              }),
             )
           } finally {
             queued.cancel()

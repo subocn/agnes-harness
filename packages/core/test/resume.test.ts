@@ -747,6 +747,9 @@ describe('resume', () => {
     const { session, log } = await reopen(storage, preset)
     expect((await session.resume()).actions[0]?.action).toBe('error')
     expect(session.op()?.phase).toMatchObject({ kind: 'failure_drain', error: { code: 'INTERRUPTED' } })
+    expect(
+      JSON.stringify((await log.scan({ type: 'user/message', limit: 10 })).map((e) => e.data)),
+    ).toContain('interrupted (INTERRUPTED)')
     // The step is closed by the resume, not left for the next writer. A drain that leaves it open
     // still ends the turn - by having its turn/end refused, the run loop giving up and the repair
     // path closing both - so the counts alone cannot tell the two apart. The open-step map can.

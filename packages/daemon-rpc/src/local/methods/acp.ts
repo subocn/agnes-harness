@@ -778,7 +778,11 @@ export function registerAcp(
           })
           running = invocation.run(async () => {
             for (;;) {
-              const out = await entry.session.run({ until: 'turn-end', signal: abort.signal })
+              const out = await entry.session.run({
+                until: 'turn-end',
+                signal: abort.signal,
+                continueRetryable: true,
+              })
               if (out.reason !== 'completed') return out
               const [row] = await entry.session.scan({ type: 'inbox', order: 'desc', limit: 1, lane: 'main' })
               // Older queued inputs can precede this prompt. Only its own claimed item ends the call.

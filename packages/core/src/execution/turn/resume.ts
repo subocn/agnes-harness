@@ -100,7 +100,14 @@ async function recoverInference(
     return 'retry'
   }
   await s.transition(
-    [cost, s.ev('effect/settled', { effectId: root.effectId, outcome: 'error' }), ...stepEnd()],
+    [
+      cost,
+      s.ev('effect/settled', { effectId: root.effectId, outcome: 'error' }),
+      // A crash that spent the retry budget used to close the turn with no continuation note,
+      // so the next prompt could not tell completed work from the discarded request.
+      interruptedRequestNote(s, 'INTERRUPTED'),
+      ...stepEnd(),
+    ],
     withPhase(cur, {
       kind: 'failure_drain',
       error: { code: 'INTERRUPTED', message: 'inference interrupted; retries exhausted' },

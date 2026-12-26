@@ -117,6 +117,7 @@ import { type ChildRolePort, type RoleDelegation, roleToolSnapshot } from '../ch
 import { unbindChildFactory } from '../child/sessions.js'
 import { numberReceiptRefs } from '../execution/turn/context-receipt.js'
 import { runDeferred } from '../execution/turn/deferred.js'
+import { continuableStopCode, continuationPrompt } from '../execution/turn/inference-failure.js'
 import type { SessionMemoryDeps } from '../execution/turn/memory-approval.js'
 import { recoverResultImages } from '../execution/turn/tool-artifacts.js'
 import { restoreToolDisclosure } from '../execution/turn/tool-disclosure.js'
@@ -2039,7 +2040,47 @@ export class SessionImpl {
     })
   }
 
-  run(opts: { until: 'turn-end' | 'idle'; signal: AbortSignal }): Promise<TurnOutcome> {
+  /**
+   * Queues one next-turn item so a continuable stop can proceed. A next-turn item that is already
+   * waiting is the continuation: this does not put a second prompt in front of it.
+   * Returns false when no next turn could be queued, and the caller keeps the original error.
+   */
+  private async queueRetryableContinuation(lastSeq: number): Promise<boolean> {
+    const pending = () =>
+      ((this.latest('inbox') as Inbox | undefined)?.items ?? []).some((item) => item.target === 'next-turn')
+    if (pending()) return true
+    try {
+      await this.enqueue('next-turn', {
+        content: [{ type: 'text', text: continuationPrompt() }],
+        actor: await this.continuationActor(),
+        kind: 'follow_up',
+        origin: 'system',
+        commandId: `retryable-continue:${lastSeq}`,
+        ifEmpty: true,
+      })
+      return true
+    } catch (error) {
+      if (error instanceof CoreError && error.code === 'E_RELATION') return pending()
+      return false
+    }
+  }
+
+  /** The prompt that opened the failed turn, skipping the runtime note this stop just wrote. */
+  private async continuationActor(): Promise<Actor> {
+    const rows = await this.scan({ type: 'user/message', order: 'desc', limit: 12, lane: this.lane })
+    for (const row of rows) {
+      if ((row.data as { kind?: string } | null)?.kind === 'runtime_context') continue
+      if (row.actor) return row.actor
+    }
+    return this.d.actor
+  }
+
+  run(opts: {
+    until: 'turn-end' | 'idle'
+    signal: AbortSignal
+    /** After a retryable provider or crash stop, open one follow-up turn. Never set for auth or abort. */
+    continueRetryable?: boolean
+  }): Promise<TurnOutcome> {
     const abortRevision = this.abortRevision
     const previous = this.running
     const work = this.active(async () => {
@@ -2081,7 +2122,7 @@ export class SessionImpl {
   private availableRoles: readonly import('@agnes/extension-api').ChildRole[] = []
 
   private async runTurns(
-    opts: { until: 'turn-end' | 'idle'; signal: AbortSignal },
+    opts: { until: 'turn-end' | 'idle'; signal: AbortSignal; continueRetryable?: boolean },
     abortRevision: number,
   ): Promise<TurnOutcome> {
     // Fresh work gets a fresh scope, unless the session is closed, in which case there is no work.
@@ -2105,6 +2146,9 @@ export class SessionImpl {
     const maxEdges = 64
     let edges = 0
     let cursor = this.lastSeq
+    // The provider retry budget is already spent when a turn ends in failure_drain.
+    // One follow-up turn can use a fresh budget. A second stop of the same kind ends the run.
+    let continuedRetryable = false
     try {
       // A caller whose signal was already aborted never fires the listener. Claim a queued prompt
       // before the first step: a fitted deferred queue throws on that signal before it can claim,
@@ -2176,8 +2220,22 @@ export class SessionImpl {
         } finally {
           this.d.quiet?.leave(this.d.quietGroup ?? this.key)
         }
-        if (shouldStopLoop(out, opts.until) && out.outcome !== 'idle')
-          return this.turnOutcome(out.reason ?? 'completed')
+        if (shouldStopLoop(out, opts.until) && out.outcome !== 'idle') {
+          const outcome = this.turnOutcome(out.reason ?? 'completed')
+          if (
+            opts.continueRetryable &&
+            !continuedRetryable &&
+            outcome.reason === 'error' &&
+            continuableStopCode(outcome.error?.code) &&
+            !cancelled() &&
+            (await this.queueRetryableContinuation(outcome.lastSeq))
+          ) {
+            continuedRetryable = true
+            this.turnEndError = undefined
+            continue
+          }
+          return outcome
+        }
         // Idle means no open turn and nothing queued to open one. Looping on would only spin:
         // acceptInput answers false every time, and new input arrives by enqueue then run().
         if (out.outcome === 'idle') return { reason: 'completed', lastSeq: this.lastSeq }

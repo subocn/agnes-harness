@@ -20,6 +20,18 @@ export function interruptedRequestNote(s: SessionImpl, code: string): EventInput
   })
 }
 
+/** Provider and crash stops a later turn can continue. Auth, abort, and budget stops are not in this set. */
+const continuableStopCodes = new Set(['TRANSPORT', 'INTERRUPTED', 'TIMEOUT', 'RATE_LIMIT'])
+
+export function continuableStopCode(code: string | undefined): boolean {
+  return code !== undefined && continuableStopCodes.has(code)
+}
+
+/** Opens the one follow-up turn after a continuable stop. The note already holds the error code. */
+export function continuationPrompt(): string {
+  return 'Continue from the last completed step. The interrupted request was discarded; do not repeat a completed tool call.'
+}
+
 /** Settle each failed request before advancing its durable retry counter or draining the turn. */
 export async function settleInferenceFailure(
   s: SessionImpl,
@@ -144,7 +156,13 @@ export async function settleInferenceFailure(
     return { phase: 'inference' }
   }
   await execution.commit(
-    [...execution.rows('error', true), stepEnd],
+    [
+      ...execution.rows('error', true),
+      // The in-process budget is spent. Keep the discarded request on the ledger so the next
+      // turn continues from the last completed step instead of starting with no record of the stop.
+      ...(error.retryable ? [interruptedRequestNote(s, error.code)] : []),
+      stepEnd,
+    ],
     withPhase(cur, {
       kind: 'failure_drain',
       error: {

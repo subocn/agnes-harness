@@ -1660,6 +1660,82 @@ describe('Inference segment', () => {
     },
   )
 
+  it('leaves a continuation note when a retryable error exhausts its budget with no partial output', async () => {
+    const err: Script = [
+      sent(),
+      { type: 'error', reason: 'error', code: 'RATE_LIMIT', message: 'slow', retryable: true },
+    ]
+    const provider = fakeProvider([err])
+    const s = await openSession({ provider })
+    s.session.preset.model.retry.baseDelayMs = 0
+    await s.session.enqueue('next-turn', { content: [{ type: 'text', text: 'hi' }], actor })
+    await s.session.acceptInput()
+    expect((await s.session.run({ until: 'turn-end', signal: new AbortController().signal })).reason).toBe(
+      'error',
+    )
+    expect(provider.requests).toHaveLength(3)
+    const notes = (await s.log.scan({ type: 'user/message', limit: 10 })).map((e) => JSON.stringify(e.data))
+    expect(notes.filter((note) => note.includes('Continue from the last completed step'))).toHaveLength(1)
+    expect(notes.some((note) => note.includes('RATE_LIMIT'))).toBe(true)
+    expect(s.session.pendingEffects()).toEqual([])
+  })
+
+  it('opens one continuation turn after a retryable stop and does not chain a second stop', async () => {
+    const err: Script = [
+      sent(),
+      { type: 'error', reason: 'error', code: 'TRANSPORT', message: 'status=502', retryable: true },
+    ]
+    const recovered = await primed([err, err, err, textTurn('kept going')])
+    recovered.session.preset.model.retry.baseDelayMs = 0
+    expect(
+      (
+        await recovered.session.run({
+          until: 'turn-end',
+          signal: new AbortController().signal,
+          continueRetryable: true,
+        })
+      ).reason,
+    ).toBe('completed')
+    expect(recovered.provider.requests).toHaveLength(4)
+    const kept = (await recovered.log.scan({ type: 'user/message', limit: 20 })).map((e) =>
+      JSON.stringify(e.data),
+    )
+    expect(kept.some((note) => note.includes('TRANSPORT'))).toBe(true)
+    expect(kept.some((note) => note.includes('do not repeat a completed tool call'))).toBe(true)
+
+    const stuck = await primed([err])
+    stuck.session.preset.model.retry.baseDelayMs = 0
+    expect(
+      (
+        await stuck.session.run({
+          until: 'turn-end',
+          signal: new AbortController().signal,
+          continueRetryable: true,
+        })
+      ).reason,
+    ).toBe('error')
+    expect(stuck.provider.requests).toHaveLength(6)
+  })
+
+  it('does not open a continuation turn for a non-retryable auth stop', async () => {
+    const { session, provider, log } = await primed([
+      [sent(), { type: 'error', reason: 'error', code: 'AUTH', message: 'no', retryable: false }],
+      textTurn('must not run'),
+    ])
+    expect(
+      (
+        await session.run({
+          until: 'turn-end',
+          signal: new AbortController().signal,
+          continueRetryable: true,
+        })
+      ).reason,
+    ).toBe('error')
+    expect(provider.requests).toHaveLength(1)
+    const notes = (await log.scan({ type: 'user/message', limit: 10 })).map((e) => JSON.stringify(e.data))
+    expect(notes.some((note) => note.includes('Continue from the last completed step'))).toBe(false)
+  })
+
   it.each(['budget', 'max_steps', 'abort'] as const)(
     'does not dispatch a scheduled retry after %s wins',
     async (stop) => {
